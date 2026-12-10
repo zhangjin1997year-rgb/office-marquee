@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Office 框选改稿",
+    "description": "在 Word、Excel、PowerPoint 预览上自由框选区域，连同修改提示词一起放入对话。",
+    "detail": "docs/DETAIL.md"
+  }
+}

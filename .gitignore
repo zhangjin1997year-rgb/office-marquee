@@ -1,0 +1,15 @@
+# Build output and local packaging artifacts
+node_modules/
+.pack/
+*.tgz
+*.zip
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local logs
+*.log

@@ -1,0 +1,4 @@
+- insert:
+    - id: office-marquee
+      name: '@local/office-marquee'
+      config: {}

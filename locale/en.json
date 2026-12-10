@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Office region prompt",
+    "description": "Drag a box over a Word, Excel, or PowerPoint preview and send the cropped region to the conversation with an edit instruction.",
+    "detail": "docs/DETAIL.md"
+  }
+}
