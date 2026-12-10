@@ -272,7 +272,7 @@ check('workbook body is a component', typeof slotRegistrations[1].disposer.compo
 const face = bodyRegistration.options.inject('session-1')
 check('face carries sessionId', face.sessionId === 'session-1')
 check('face carries copy', typeof face.t === 'function')
-check('face carries the send action', typeof face.sendRegion === 'function')
+check('face carries the send action', typeof face.sendRegions === 'function')
 
 section('browser module: waiting path')
 const lateRegistrations = []
@@ -326,6 +326,83 @@ check('merge sorts into document order', merged.map(page => page.key).join(',') 
 const repeated = helpers.mergePages([pageOne, pageTwo], [pageOne])
 check('merge keeps one entry per page', repeated.length === 2, String(repeated.length))
 check('merge keeps page content stable', repeated[1] === pageTwo)
+
+section('composer staging')
+// A second module instance whose plugin context provides the conversation
+// services, so the real send action can be exercised end to end.
+const staged = {}
+let attachmentsAccepted = true
+const conversationFake = {
+  createDrafts(sessionId, files) {
+    staged.sessionId = sessionId
+    staged.files = files
+    return files.map((_, index) => ({ id: `draft-${index}` }))
+  },
+  input: {
+    for(scope) {
+      staged.scope = scope
+      return {
+        addAttachments(ids) { staged.ids = ids; return attachmentsAccepted },
+        setDraft(text) { staged.text = text },
+        focus() { staged.focused = true },
+        state: { getSnapshot: () => ({ draft: '' }) },
+      }
+    },
+  },
+  releaseDraftAttachments(drafts) { staged.released = drafts.length },
+}
+const sessionsFake = { scope(id) { return { scopedTo: id } } }
+
+let captured2
+const secondWindow = { __ModuleLoader__: { load(entry) { captured2 = entry } } }
+new Function('window', 'document', source)(secondWindow, fakeDocument)
+const plugin2 = captured2.factory(name => {
+  if (name === 'react') return React
+  throw new Error(`unexpected require ${name}`)
+})
+const faces2 = []
+const previews2 = { register() { return () => {} } }
+const slots2 = {
+  inject(name, callback) { callback(); return () => {} },
+  register(options, component) { faces2.push(options.inject('session-9')); return { options, component } },
+}
+const ctx2 = {
+  locale: {
+    register() { return () => {} },
+    bind: () => key => (key === 'messageHeader' ? 'HDR {path} | {count}' : key),
+  },
+  effect(fn) { return fn() },
+  slots: slots2,
+  get(name) {
+    if (name === 'documentPreviews') return previews2
+    if (name === 'conversation') return conversationFake
+    if (name === 'sessions') return sessionsFake
+    return undefined
+  },
+}
+plugin2.apply(ctx2)
+const sendRegions = faces2[0].sendRegions
+
+const regions = [
+  { pageLabel: '第 1 页', rect: { x: 10, y: 10, width: 100, height: 40 }, blob: new Blob(['a'], { type: 'image/png' }), prompt: '把标题改成“沙特专项”' },
+  { pageLabel: '第 2 页', rect: { x: 20, y: 60, width: 80, height: 30 }, blob: new Blob(['b'], { type: 'image/png' }), prompt: '删掉这一段' },
+]
+await sendRegions('session-9', 'C:/work/报告.docx', regions)
+check('one session for the whole set', staged.sessionId === 'session-9')
+check('one file per region', staged.files.length === 2, String(staged.files?.length))
+check('files are numbered in box order', staged.files.map(file => file.name).join(',') === 'office-region-1.png,office-region-2.png', staged.files.map(file => file.name).join(','))
+check('files are PNG', staged.files.every(file => file.type === 'image/png'))
+check('all drafts attached at once', JSON.stringify(staged.ids) === '["draft-0","draft-1"]')
+check('message opens with the file path and count', staged.text.startsWith('HDR C:/work/报告.docx | 2'), staged.text.split('\n')[0])
+check('message numbers every instruction', staged.text.includes('1. 第 1 页：把标题改成“沙特专项”') && staged.text.includes('2. 第 2 页：删掉这一段'))
+check('composer keeps focus', staged.focused === true)
+
+attachmentsAccepted = false
+let refused
+try { await sendRegions('session-9', 'C:/work/报告.docx', regions) } catch (error) { refused = error }
+check('a locked composer is reported', refused !== undefined && String(refused.message).length > 0)
+check('unaccepted drafts are released', staged.released === 2)
+attachmentsAccepted = true
 
 section('result')
 if (failures > 0) {

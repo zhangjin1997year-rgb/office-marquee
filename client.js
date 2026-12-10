@@ -2,9 +2,10 @@
  * Office region prompt — browser half.
  *
  * Registers a document preview renderer for Word, PowerPoint, and Excel files
- * that draws the pages as images and lets the user drag a box over any region.
- * The cropped region is staged in the conversation composer together with the
- * instruction typed under it, so the user reviews and sends it.
+ * that draws the pages as images and lets the user box any number of regions.
+ * Each box carries its own instruction, typed in a small editor right under the
+ * box; the boxes are then staged together in the conversation composer as one
+ * numbered set of crops plus the matching instructions.
  *
  * Page images come from this bundle's own Host route (`/api/office-marquee.pages`),
  * which renders them through the shared Office converter.
@@ -29,6 +30,8 @@ window.__ModuleLoader__.load({
     const MAX_PAGES = 16
     const DPI = 100
     const MIN_BOX = 6
+    /** How long a transient status line stays on screen. */
+    const TOAST_MS = 4200
 
     /* ────────────────────────────── copy ────────────────────────────── */
 
@@ -40,18 +43,24 @@ window.__ModuleLoader__.load({
         retry: '重试',
         selectOn: '框选中',
         selectOff: '框选',
-        hintDrag: '在页面上拖动，框出要修改的区域',
+        hintDrag: '拖动框出区域，可连续框多个；在框下直接写修改要求',
         hintIdle: '点“框选”后可拖动选择区域',
         total: '共 {count} 页',
         truncated: '为保持流畅，只显示前 {count} 页',
         page: '第 {n} 页',
         area: '区域',
-        placeholder: '描述这块区域要如何修改…',
-        send: '放入输入框',
+        count: '已选 {count} 个',
+        region: '区域 {n}',
+        editorPlaceholder: '写这块要改成什么…',
+        done: '完成',
+        remove: '删除',
+        open: '编辑这个区域',
+        sendAll: '放入输入框',
+        sendAllCount: '放入输入框（{count}）',
         sending: '放入中…',
-        clear: '清除',
-        sent: '已放入对话输入框，检查后按 Enter 发送。',
-        copied: '图片已复制到剪贴板。',
+        needPrompt: '先在框下写下要改什么',
+        sent: '已把 {count} 个区域放进对话输入框，检查后按 Enter 发送。',
+        messageHeader: '请修改这个文件：{path}\n下面按编号对应随消息附上的 {count} 张区域截图：',
         switchHint: '也可以在右上角的预览切换菜单里换回内置预览。',
         unavailable: '文档渲染服务不可用，请确认 LibreOffice 组件已随应用安装。',
         tooLarge: '文档过大，无法渲染预览。',
@@ -71,18 +80,24 @@ window.__ModuleLoader__.load({
         retry: 'Retry',
         selectOn: 'Selecting',
         selectOff: 'Select',
-        hintDrag: 'Drag on a page to box the region you want changed',
+        hintDrag: 'Drag to box a region; box as many as you need, then type under each box',
         hintIdle: 'Turn on Select, then drag a region',
         total: '{count} pages',
         truncated: 'Showing the first {count} pages',
         page: 'Page {n}',
         area: 'Area',
-        placeholder: 'Describe how this region should change…',
-        send: 'Add to composer',
+        count: '{count} selected',
+        region: 'Region {n}',
+        editorPlaceholder: 'What should this region become…',
+        done: 'Done',
+        remove: 'Remove',
+        open: 'Edit this region',
+        sendAll: 'Add to composer',
+        sendAllCount: 'Add to composer ({count})',
         sending: 'Adding…',
-        clear: 'Clear',
-        sent: 'Added to the composer — review it and press Enter to send.',
-        copied: 'The image was copied to the clipboard.',
+        needPrompt: 'Write what should change under a box first',
+        sent: 'Added {count} regions to the composer — review and press Enter.',
+        messageHeader: 'Edit this file: {path}\nThe {count} regions are attached in the same order as the numbered changes below:',
         switchHint: 'You can also switch back to the built-in preview from the viewer menu.',
         unavailable: 'Document rendering is unavailable; check that the LibreOffice component is installed.',
         tooLarge: 'The document is too large to preview.',
@@ -91,7 +106,7 @@ window.__ModuleLoader__.load({
         invalid: 'This file could not be parsed as a previewable document.',
         unreadable: 'The file could not be read.',
         failed: 'Rendering failed: {message}',
-        sendUnavailable: 'No conversation composer is available to receive the image.',
+        sendUnavailable: 'No conversation composer is available to receive the images.',
         composerBusy: 'The conversation is sending another message; try again shortly.',
         badAddress: 'This file address could not be parsed.',
       },
@@ -202,7 +217,7 @@ window.__ModuleLoader__.load({
      * image's own pixels, so the result is exact whatever the display scale is.
      * @param img - the displayed image element.
      * @param rect - the rectangle in source pixels of the page image.
-     * @returns the PNG data URL, the Blob, and the pixel size.
+     * @returns the PNG Blob and the pixel size.
      */
     async function cropOf(img, rect) {
       if (!img.naturalWidth || !img.naturalHeight) return undefined
@@ -216,27 +231,31 @@ window.__ModuleLoader__.load({
       const context = canvas.getContext('2d')
       if (context === null) return undefined
       context.drawImage(img, left, top, width, height, 0, 0, width, height)
-      const dataUrl = canvas.toDataURL('image/png')
       const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/png') })
       if (!blob) return undefined
-      return { dataUrl, blob, width, height }
+      return { blob, width, height }
     }
 
     /* ─────────────────────────── send to chat ─────────────────────────── */
 
     /**
      * Bind the composer staging action to the conversation services.
+     *
+     * Every box becomes one attachment, in box order, and the instruction text
+     * numbers the same order, so a multi-region edit arrives as one message.
      * @param ctx - client plugin context.
      * @param t - this namespace's copy.
-     * @returns the action the dock calls.
+     * @returns the action the toolbar calls.
      */
     function makeSender(ctx, t) {
-      return async function sendRegion(sessionId, blob, prompt) {
+      return async function sendRegions(sessionId, pathLabel, regions) {
         const conversation = ctx.get('conversation')
         const sessions = ctx.get('sessions')
         if (!conversation || !sessions) throw new Error(t('sendUnavailable'))
-        const file = new File([blob], `office-region-${Date.now()}.png`, { type: 'image/png' })
-        const drafts = conversation.createDrafts(sessionId, [file], true)
+        const files = regions.map((region, index) => new File(
+          [region.blob], `office-region-${index + 1}.png`, { type: 'image/png' },
+        ))
+        const drafts = conversation.createDrafts(sessionId, files, true)
         const ids = drafts.map((draft) => draft.id)
         let input
         try {
@@ -256,7 +275,12 @@ window.__ModuleLoader__.load({
         } catch {
           current = ''
         }
-        input.setDraft(current.trim() === '' ? prompt : `${current.replace(/\s+$/u, '')}\n\n${prompt}`)
+        const header = t('messageHeader')
+          .replace('{path}', pathLabel || '')
+          .replace('{count}', String(regions.length))
+        const lines = regions.map((region, index) => `${index + 1}. ${region.pageLabel}：${region.prompt.trim()}`)
+        const text = `${header}\n${lines.join('\n')}`
+        input.setDraft(current.trim() === '' ? text : `${current.replace(/\s+$/u, '')}\n\n${text}`)
         if (typeof input.focus === 'function') input.focus()
       }
     }
@@ -302,13 +326,12 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The document body: a page column, the marquee gesture, and the docked
-     * instruction editor.
+     * The document body: the page column, the box gesture, and this view's tools.
      * @param props - standard document-body props plus this renderer's injected face.
      * @returns the preview.
      */
     function Body(props) {
-      const { content, resourceAddress, scrollportRef, sessionId, t, sendRegion, useTabInfo, useResource } = props
+      const { content, resourceAddress, scrollportRef, sessionId, t, sendRegions, useTabInfo, useResource } = props
       const request = content && content.kind === 'renderer' ? content : undefined
       const revision = request === undefined ? 0 : request.revision
       const requestRef = useRef(request)
@@ -321,16 +344,18 @@ window.__ModuleLoader__.load({
       const metaVersion = meta && meta.value !== undefined ? meta.value.version : undefined
       const metaVersionRef = useRef(metaVersion)
       metaVersionRef.current = metaVersion
+      const absolutePath = meta && meta.value !== undefined ? meta.value.absolutePath : undefined
 
       const file = useMemo(() => parseSessionFile(resourceAddress), [resourceAddress])
       const isSheet = file !== undefined && SHEETS.has(extensionOf(file.path))
 
       const [state, setState] = useState({ status: 'loading', error: '', pages: [], pageCount: 0, truncated: false })
       const [selectMode, setSelectMode] = useState(true)
-      const [selection, setSelection] = useState(undefined)
-      const [prompt, setPrompt] = useState('')
+      const [regions, setRegions] = useState([])
+      const [editing, setEditing] = useState(undefined)
       const [sending, setSending] = useState(false)
-      const [note, setNote] = useState(undefined)
+      const [toast, setToast] = useState(undefined)
+      const regionSeq = useRef(0)
 
       const retry = useCallback(() => {
         const current = requestRef.current
@@ -347,9 +372,9 @@ window.__ModuleLoader__.load({
           ? AbortSignal.any([controller.signal, tabSignal])
           : controller.signal
         setState({ status: 'loading', error: '', pages: [], pageCount: 0, truncated: false })
-        setSelection(undefined)
-        setPrompt('')
-        setNote(undefined)
+        setRegions([])
+        setEditing(undefined)
+        setToast(undefined)
         const load = async () => {
           try {
             const first = await requestPages({
@@ -399,40 +424,87 @@ window.__ModuleLoader__.load({
       }, [revision, file, isSheet, t, tabSignal])
 
       useEffect(() => {
-        if (selection === undefined) return
-        const onKey = (event) => {
-          if (event.key !== 'Escape') return
-          event.preventDefault()
-          setSelection(undefined)
-        }
-        document.addEventListener('keydown', onKey)
-        return () => document.removeEventListener('keydown', onKey)
-      }, [selection])
+        if (toast === undefined) return
+        const timer = setTimeout(() => setToast(undefined), TOAST_MS)
+        return () => clearTimeout(timer)
+      }, [toast])
 
-      const submit = useCallback(async () => {
-        const chosen = selection
-        const text = prompt.trim()
-        if (chosen === undefined || text === '' || sending) return
+      const createRegion = useCallback((page, rect, crop) => {
+        regionSeq.current += 1
+        const id = `region-${regionSeq.current}`
+        setRegions((previous) => [...previous, {
+          id, pageKey: page.key, pageLabel: page.label, rect, blob: crop.blob, prompt: '',
+        }])
+        setEditing(id)
+        setToast(undefined)
+      }, [])
+
+      const openRegion = useCallback((id) => setEditing(id), [])
+
+      const removeRegion = useCallback((id) => {
+        setRegions((previous) => previous.filter((region) => region.id !== id))
+        setEditing((current) => (current === id ? undefined : current))
+      }, [])
+
+      const setRegionPrompt = useCallback((id, text) => {
+        setRegions((previous) => previous.map((region) => (region.id === id ? { ...region, prompt: text } : region)))
+      }, [])
+
+      const closeRegion = useCallback((id) => {
+        setEditing((current) => (current === id ? undefined : current))
+        // Closing a box that was never written in drops it, so an empty box
+        // does not linger and change the numbering for nothing.
+        setRegions((previous) => previous.filter((region) => region.id !== id || region.prompt.trim() !== ''))
+      }, [])
+
+      const numbers = useMemo(() => {
+        const map = new Map()
+        regions.forEach((region, index) => map.set(region.id, index + 1))
+        return map
+      }, [regions])
+      const ready = regions.filter((region) => region.prompt.trim() !== '')
+
+      const sendAll = useCallback(async () => {
+        if (sending) return
+        const pending = regions.filter((region) => region.prompt.trim() !== '')
+        if (pending.length === 0) {
+          setToast({ tone: 'info', text: t('needPrompt') })
+          return
+        }
         setSending(true)
-        setNote(undefined)
+        setToast(undefined)
         try {
-          await sendRegion(sessionId, chosen.blob, text)
-          setNote({ tone: 'ok', text: t('sent') })
-          setPrompt('')
-          setSelection(undefined)
+          const pathLabel = absolutePath ?? (file === undefined ? '' : file.path)
+          await sendRegions(sessionId, pathLabel, pending)
+          setRegions([])
+          setEditing(undefined)
+          setToast({ tone: 'ok', text: t('sent').replace('{count}', String(pending.length)) })
         } catch (error) {
-          let copied = false
-          try {
-            await navigator.clipboard.write([new ClipboardItem({ 'image/png': chosen.blob })])
-            copied = true
-          } catch {
-            copied = false
-          }
-          setNote({ tone: 'error', text: `${copied ? `${t('copied')} ` : ''}${String(error && error.message ? error.message : error)}` })
+          setToast({ tone: 'error', text: String(error && error.message ? error.message : error) })
         } finally {
           setSending(false)
         }
-      }, [prompt, selection, sendRegion, sending, sessionId, t])
+      }, [absolutePath, file, regions, sendRegions, sending, sessionId, t])
+
+      useEffect(() => {
+        if (editing === undefined) return
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          closeRegion(editing)
+        }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [editing, closeRegion])
+
+      const actions = useMemo(() => ({
+        create: createRegion,
+        open: openRegion,
+        remove: removeRegion,
+        close: closeRegion,
+        prompt: setRegionPrompt,
+        send: sendAll,
+      }), [closeRegion, createRegion, openRegion, removeRegion, sendAll, setRegionPrompt])
 
       const toolbar = h('div', { className: 'om-toolbar' },
         h('button', {
@@ -444,9 +516,17 @@ window.__ModuleLoader__.load({
           h(MarqueeGlyph, { active: selectMode }),
           t(selectMode ? 'selectOn' : 'selectOff')),
         h('span', { className: 'om-hint' }, t(selectMode ? 'hintDrag' : 'hintIdle')),
-        state.status === 'ready' && state.pageCount > 1
-          ? h('span', { className: 'om-count' }, t('total').replace('{count}', String(state.pageCount)))
-          : null)
+        regions.length === 0
+          ? null
+          : h('span', { className: 'om-count' }, t('count').replace('{count}', String(regions.length))),
+        h('button', {
+          type: 'button',
+          className: 'om-btn om-btn--primary',
+          disabled: sending || ready.length === 0,
+          onClick: () => { void sendAll() },
+        }, sending
+          ? t('sending')
+          : ready.length === 0 ? t('sendAll') : t('sendAllCount').replace('{count}', String(ready.length))))
 
       let body
       if (file === undefined) {
@@ -463,68 +543,41 @@ window.__ModuleLoader__.load({
           key: page.key,
           page,
           selectMode,
-          box: selection !== undefined && selection.key === page.key ? selection.rect : undefined,
-          onPick: (picked) => { setSelection(picked); setNote(undefined) },
-          })).concat(state.truncated
-            ? [h('p', { key: 'more', className: 'om-foot' }, t('truncated').replace('{count}', String(MAX_PAGES)))]
-            : [])
+          regions: regions.filter((region) => region.pageKey === page.key),
+          editingId: editing,
+          numbers,
+          actions,
+          sending,
+          t,
+        })).concat(state.truncated
+          ? [h('p', { key: 'more', className: 'om-foot' }, t('truncated').replace('{count}', String(MAX_PAGES)))]
+          : [])
       }
-
-      const dock = selection === undefined ? null : h('div', { className: 'om-dock' },
-        h('div', { className: 'om-dockRow' },
-          h('img', { className: 'om-thumb', src: selection.dataUrl, alt: '' }),
-          h('div', { className: 'om-dockMain' },
-            h('div', { className: 'om-meta' }, `${selection.label} · ${selection.width}×${selection.height} px`),
-            h('textarea', {
-              className: 'om-input',
-              rows: 2,
-              value: prompt,
-              placeholder: t('placeholder'),
-              disabled: sending,
-              // The box was just drawn by hand; the next thing wanted is typing.
-              autoFocus: true,
-              onChange: (event) => setPrompt(event.target.value),
-              onKeyDown: (event) => {
-                if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-                  event.preventDefault()
-                  void submit()
-                }
-              },
-            }))),
-        h('div', { className: 'om-dockActions' },
-          h('button', {
-            type: 'button',
-            className: 'om-btn om-btn--ghost',
-            disabled: sending,
-            onClick: () => { setSelection(undefined); setPrompt(''); setNote(undefined) },
-          }, t('clear')),
-          h('button', {
-            type: 'button',
-            className: 'om-btn om-btn--primary',
-            disabled: sending || prompt.trim() === '',
-            onClick: () => { void submit() },
-          }, sending ? t('sending') : t('send'))),
-        note === undefined ? null : h('div', { className: `om-note${note.tone === 'error' ? ' om-note--error' : ''}` }, note.text))
 
       return h('div', { className: 'om-root' },
         toolbar,
         h('div', { className: 'om-stage', ref: scrollportRef }, body),
-        dock)
+        toast === undefined
+          ? null
+          : h('div', {
+            className: `om-toast${toast.tone === 'error' ? ' om-toast--error' : ''}`,
+            role: 'status',
+          }, toast.text))
     }
 
     /**
-     * One page image with the marquee gesture.
+     * One page image with the box gesture, the committed boxes, and the inline
+     * instruction editor.
      *
      * The gesture works in the page image's own pixels: the overlay is an SVG
-     * whose viewBox is that pixel grid, and the committed box is stored as the
-     * crop rectangle itself. Nothing therefore depends on the pane's layout, so
-     * the box cannot drift when the pane, the dock, or the scroll position
-     * changes after the drag.
-     * @param props - the page, whether selecting is on, the committed box, and the pick callback.
+     * whose viewBox is that pixel grid, and every box is stored as the crop
+     * rectangle itself. Nothing therefore depends on the pane's layout, so a box
+     * cannot drift when the pane, the editor, or the scroll position changes.
+     * @param props - the page, whether boxing is on, its boxes, and the shared actions.
      * @returns the page block.
      */
     function PageBlock(props) {
-      const { page, selectMode, box, onPick } = props
+      const { page, selectMode, regions, editingId, numbers, actions, sending, t } = props
       const imageRef = useRef(null)
       const dragRef = useRef(undefined)
       const [drag, setDrag] = useState(undefined)
@@ -580,18 +633,30 @@ window.__ModuleLoader__.load({
         if (image === null) return
         void cropOf(image, rect).then((crop) => {
           if (crop === undefined) return
-          onPick({ key: page.key, label: page.label, rect, ...crop })
+          actions.create(page, rect, crop)
         })
       }
 
-      const active = drag === undefined
-        ? box
+      const live = drag === undefined
+        ? undefined
         : {
           x: Math.min(drag.x0, drag.x1),
           y: Math.min(drag.y0, drag.y1),
           width: Math.abs(drag.x1 - drag.x0),
           height: Math.abs(drag.y1 - drag.y0),
         }
+
+      const editingRegion = regions.find((region) => region.id === editingId)
+      let cardStyle
+      if (editingRegion !== undefined) {
+        const leftRatio = editingRegion.rect.x / page.width
+        const rightRatio = (editingRegion.rect.x + editingRegion.rect.width) / page.width
+        const bottomRatio = (editingRegion.rect.y + editingRegion.rect.height) / page.height
+        cardStyle = { top: `${Math.min(100, bottomRatio * 100)}%`, marginTop: '6px' }
+        // Keep the editor inside the pane: boxes on the right half grow leftwards.
+        if (rightRatio > 0.55) cardStyle.right = `${Math.max(0, (1 - rightRatio) * 100)}%`
+        else cardStyle.left = `${Math.max(0, leftRatio * 100)}%`
+      }
 
       return h('div', { className: 'om-figure' },
         h('div', { className: 'om-caption' }, page.label),
@@ -613,21 +678,80 @@ window.__ModuleLoader__.load({
             width: page.width,
             height: page.height,
           }),
-          active === undefined ? null : h('svg', {
+          h('svg', {
             className: 'om-marquee',
             viewBox: `0 0 ${page.width} ${page.height}`,
             preserveAspectRatio: 'none',
             'aria-hidden': 'true',
-          }, h('rect', {
-            className: 'om-marqueeRect',
-            x: active.x,
-            y: active.y,
-            width: active.width,
-            height: active.height,
-          }))))
+          },
+            regions.map((region) => h('rect', {
+              key: region.id,
+              className: 'om-region',
+              x: region.rect.x,
+              y: region.rect.y,
+              width: region.rect.width,
+              height: region.rect.height,
+            })),
+            live === undefined ? null : h('rect', {
+              className: 'om-marqueeRect',
+              x: live.x,
+              y: live.y,
+              width: live.width,
+              height: live.height,
+            })),
+          regions.map((region) => h('button', {
+            key: `${region.id}-badge`,
+            type: 'button',
+            className: 'om-badge',
+            style: {
+              left: `${(region.rect.x / page.width) * 100}%`,
+              top: `${(region.rect.y / page.height) * 100}%`,
+            },
+            title: t('open'),
+            onPointerDown: (event) => event.stopPropagation(),
+            onClick: () => actions.open(region.id),
+          }, String(numbers.get(region.id) ?? ''))),
+          editingRegion === undefined ? null : h('div', {
+            className: 'om-card',
+            style: cardStyle,
+            onPointerDown: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'om-cardHead' },
+              h('span', { className: 'om-cardTitle' },
+                `${t('region').replace('{n}', String(numbers.get(editingRegion.id) ?? ''))} · ${editingRegion.pageLabel}`),
+              h('button', {
+                type: 'button',
+                className: 'om-iconBtn',
+                title: t('done'),
+                onClick: () => actions.close(editingRegion.id),
+              }, '✓'),
+              h('button', {
+                type: 'button',
+                className: 'om-iconBtn',
+                title: t('remove'),
+                onClick: () => actions.remove(editingRegion.id),
+              }, '×')),
+            h('textarea', {
+              className: 'om-cardInput',
+              rows: 3,
+              value: editingRegion.prompt,
+              placeholder: t('editorPlaceholder'),
+              disabled: sending,
+              autoFocus: true,
+              onChange: (event) => actions.prompt(editingRegion.id, event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  actions.close(editingRegion.id)
+                } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                  event.preventDefault()
+                  actions.send()
+                }
+              },
+            }))))
     }
 
-    /** The marquee toggle's glyph. */
+    /** The box toggle's glyph. */
     function MarqueeGlyph({ active }) {
       return h('svg', { width: 13, height: 13, viewBox: '0 0 16 16', 'aria-hidden': 'true', className: 'om-glyph' },
         h('rect', {
@@ -640,7 +764,7 @@ window.__ModuleLoader__.load({
     /* ───────────────────────────── styles ───────────────────────────── */
 
     const CSS = `
-.om-root{display:flex;flex-direction:column;height:100%;min-height:0;font-family:var(--dsw-font,sans-serif);color:var(--dsw-alias-label-primary)}
+.om-root{position:relative;display:flex;flex-direction:column;height:100%;min-height:0;font-family:var(--dsw-font,sans-serif);color:var(--dsw-alias-label-primary)}
 .om-toolbar{display:flex;flex:0 0 auto;gap:8px;align-items:center;padding:6px 12px;border-bottom:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base)}
 .om-toggle{display:inline-flex;flex:0 0 auto;gap:6px;align-items:center;height:26px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}
 .om-toggle:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -655,35 +779,35 @@ window.__ModuleLoader__.load({
 .om-figure{display:block;width:100%}
 .om-figure + .om-figure{margin-top:14px}
 .om-caption{margin-bottom:4px;font-size:11px;color:var(--dsw-alias-label-document-preview)}
-.om-page{position:relative;display:block;width:100%;overflow:hidden;touch-action:pan-y}
+.om-page{position:relative;display:block;width:100%;touch-action:pan-y}
 .om-page--selecting{touch-action:none;cursor:crosshair}
 .om-pageImage{display:block;width:100%;height:auto;background:#fff;box-shadow:var(--dsw-elevation-prominent,0 1px 4px rgba(0,0,0,.18))}
-/* The overlay maps the page's own pixel grid onto the displayed image, so the
-   box needs no CSS percentage math and cannot drift. */
+/* The overlay maps the page's own pixel grid onto the displayed image, so boxes
+   need no CSS percentage math and cannot drift. */
 .om-marquee{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .om-marqueeRect{fill:color-mix(in srgb,var(--dsw-alias-brand-primary) 16%,transparent);stroke:var(--dsw-alias-brand-primary);stroke-width:2;vector-effect:non-scaling-stroke}
-.om-dock{display:flex;flex:0 0 auto;flex-direction:column;gap:8px;box-sizing:border-box;padding:10px 12px;border-top:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1)}
-.om-dockRow{display:flex;gap:10px}
-.om-thumb{flex:0 0 auto;width:76px;height:76px;box-sizing:border-box;object-fit:contain;border:0.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-document-preview)}
-.om-dockMain{display:flex;flex:1 1 auto;flex-direction:column;gap:6px;min-width:0}
-.om-meta{overflow:hidden;font-size:11px;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap}
-.om-input{flex:1 1 auto;box-sizing:border-box;min-height:52px;max-height:132px;padding:6px 8px;resize:vertical;border:0.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;line-height:1.5;outline:none}
-.om-input:focus{border-color:var(--dsw-alias-state-business-primary)}
-.om-input:disabled{opacity:.6}
-.om-dockActions{display:flex;gap:8px;justify-content:flex-end}
+.om-region{fill:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);stroke:var(--dsw-alias-brand-primary);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.om-badge{position:absolute;z-index:2;box-sizing:border-box;min-width:18px;height:18px;padding:0 4px;transform:translate(-50%,-50%);border:0;border-radius:9px;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-on-color);font:inherit;font-size:10.5px;line-height:18px;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.28)}
+.om-badge:hover{background:var(--dsw-alias-button-primary-hover)}
+.om-card{position:absolute;z-index:3;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;width:clamp(200px,72%,340px);padding:8px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 8px 24px rgba(0,0,0,.2)}
+.om-cardHead{display:flex;align-items:center;gap:4px}
+.om-cardTitle{flex:1 1 auto;min-width:0;overflow:hidden;font-size:11px;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap}
+.om-iconBtn{flex:0 0 auto;width:20px;height:20px;padding:0;border:0.5px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}
+.om-iconBtn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.om-cardInput{box-sizing:border-box;width:100%;min-height:56px;max-height:150px;padding:6px 8px;resize:vertical;border:0.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;line-height:1.5;outline:none}
+.om-cardInput:focus{border-color:var(--dsw-alias-state-business-primary)}
+.om-cardInput:disabled{opacity:.6}
+.om-toast{position:absolute;left:50%;bottom:14px;z-index:6;box-sizing:border-box;max-width:80%;padding:6px 12px;transform:translateX(-50%);border:0.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:12px;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.om-toast--error{color:var(--dsw-alias-state-error-primary)}
 .om-btn{height:28px;padding:0 12px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer}
 .om-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
 .om-btn:disabled{opacity:.45;cursor:default}
-.om-btn--ghost{background:transparent}
-.om-btn--primary{border-color:transparent;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-on-color)}
+.om-btn--primary{border-color:transparent;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-on-color);white-space:nowrap}
 .om-btn--primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}
-.om-note{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
-.om-note--error{color:var(--dsw-alias-state-error-primary)}
-.om-status{display:flex;flex:1 1 auto;flex-direction:column;gap:10px;align-items:center;justify-content:center;min-height:220px;padding:24px;color:var(--dsw-alias-label-document-preview);font-size:12.5px;text-align:center}
-.om-status--error{color:var(--dsw-alias-label-document-preview)}
+.om-status{display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;min-height:220px;padding:24px;color:var(--dsw-alias-label-document-preview);font-size:12.5px;text-align:center}
 .om-statusHint{font-size:11px;color:var(--dsw-alias-label-tertiary)}
 .om-spinner{width:20px;height:20px;border:2px solid var(--dsw-alias-border-l3);border-top-color:var(--dsw-alias-brand-primary);border-radius:50%;animation:om-spin .8s linear infinite}
-.om-foot{font-size:11px;color:var(--dsw-alias-label-document-preview);text-align:center}
+.om-foot{margin:0;font-size:11px;color:var(--dsw-alias-label-document-preview);text-align:center}
 @keyframes om-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion: reduce){.om-spinner{animation-duration:2.4s}}
 `
@@ -705,7 +829,7 @@ window.__ModuleLoader__.load({
         return () => style.remove()
       }, 'office-marquee: styles')
 
-      const sendRegion = makeSender(ctx, t)
+      const sendRegions = makeSender(ctx, t)
 
       const setup = (previews) => {
         const slots = ctx.slots
@@ -723,7 +847,7 @@ window.__ModuleLoader__.load({
           name: 'sidebar.right.tab.document',
           key: ID,
           locale: NS,
-          inject: (sessionId) => ({ t, sendRegion, sessionId }),
+          inject: (sessionId) => ({ t, sendRegions, sessionId }),
         }, Body)), 'office-marquee: document body')
 
         // Workbooks stay on the built-in spreadsheet viewer (grid selection,
@@ -742,7 +866,7 @@ window.__ModuleLoader__.load({
           name: 'sidebar.right.tab.document',
           key: SHEET_ID,
           locale: NS,
-          inject: (sessionId) => ({ t, sendRegion, sessionId }),
+          inject: (sessionId) => ({ t, sendRegions, sessionId }),
         }, Body)), 'office-marquee: workbook body')
       }
 
